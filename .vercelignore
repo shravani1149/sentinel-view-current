@@ -1,0 +1,6 @@
+backend
+certs
+dist
+node_modules
+uploads
+test_upload.jpg

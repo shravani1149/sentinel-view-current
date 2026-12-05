@@ -1,0 +1,42 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+certs
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Local configuration, credentials, model weights, and runtime artifacts
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pt
+__pycache__/
+*.py[cod]
+uploads/
+backend/models/
+backend/tmp_*.mp4
+backend/*_out.txt
+backend/debug_output*.txt
+backend/app_log.txt
+test_upload.jpg
