@@ -1,20 +1,23 @@
 # Sentinel View
 
-## Deploy the frontend to Vercel
+## Deploy to Vercel and Render
 
-Import this project into Vercel and set the project root to the directory containing `package.json`. Use these build settings:
+Deploy the Flask API to Render first, then deploy the frontend to Vercel. Both platforms should use the same Git repository.
 
-- Framework preset: Vite
-- Build command: `npm run build`
-- Output directory: `dist`
-- Install command: `npm install`
+### Render API
 
-The included `vercel.json` sends app routes to `index.html` for SPA navigation.
+The included `render.yaml` defines the Python web service. In Render, create a Blueprint from the repository and deploy `sentinel-view-api`. Its health check is `/health`; after deployment, copy the service's public URL.
 
-## Backend requirement
+The backend runs one Gunicorn worker because its processing state is held in memory. The free Render plan may sleep while idle and has limited CPU/memory, so model inference can be slow or exceed its resources.
 
-Vercel hosts the frontend only. The Flask backend in `backend/` runs long-lived video-processing threads, streams video, writes uploaded files, and loads large YOLO models; it needs a separate persistent server and is not suitable for Vercel Functions as currently implemented.
+### Vercel frontend
 
-Deploy the backend to a host that supports the required Python packages, model files, persistent processing, and video streaming. Then add `VITE_API_BASE` in the Vercel project's Environment Variables, set to the backend's public base URL (for example, `https://api.example.com`, with no trailing slash). Redeploy after setting it. The backend must allow requests from the deployed frontend origin.
+Import the same repository into Vercel and set the project root to the directory containing `package.json`. Use the Vite preset, `npm install`, `npm run build`, and `dist` as the output directory. The included `vercel.json` sends app routes to `index.html` for SPA navigation.
 
-Without a deployed backend and `VITE_API_BASE`, the frontend can load on Vercel but its live data, uploads, and video processing will not work.
+In Vercel's Environment Variables, set `VITE_API_BASE` to the Render service's public URL, without a trailing slash or `/api` suffix (for example, `https://sentinel-view-api.onrender.com`). Redeploy the frontend after setting it. The backend must allow requests from the deployed frontend origin.
+
+Without the Render API and `VITE_API_BASE`, the frontend can load on Vercel but its live data, uploads, and video processing will not work. The backend downloads the lightweight YOLOv8n weights when no local weights are present.
+
+## Live camera performance
+
+The browser keeps the camera preview live and sends small, sequential frame samples to the backend's `/frame` endpoint for detection; these samples are not saved as uploaded media. The fast path uses the lightweight YOLOv8n model and a single inference pass. A free CPU backend still has limited processing capacity, so detection updates arrive at the backend's processing rate rather than at the camera's full frame rate. For lower latency, run the backend on a machine with a GPU or a higher-performance CPU.

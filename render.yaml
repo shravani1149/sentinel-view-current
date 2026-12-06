@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: sentinel-view-api
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision && pip install -r requirements.txt
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 0 app:app
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9

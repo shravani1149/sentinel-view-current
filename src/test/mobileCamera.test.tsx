@@ -88,6 +88,7 @@ describe("Mobile responsiveness and smartphone camera controls", () => {
     });
 
     const uploadMedia = vi.fn().mockResolvedValue(true);
+    const analyzeFrame = vi.fn().mockResolvedValue(true);
     const startProcessing = vi.fn().mockResolvedValue({ ok: true });
     const stopProcessing = vi.fn().mockResolvedValue(undefined);
 
@@ -98,6 +99,7 @@ describe("Mobile responsiveness and smartphone camera controls", () => {
         startProcessing={startProcessing}
         stopProcessing={stopProcessing}
         uploadMedia={uploadMedia}
+        analyzeFrame={analyzeFrame}
       />,
     );
 
@@ -115,7 +117,8 @@ describe("Mobile responsiveness and smartphone camera controls", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Capture Image/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Live Detect: ON/i })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Capture Image/i })).not.toBeInTheDocument();
       expect(screen.getByRole("button", { name: /Switch Camera \(Rear\)/i })).toBeInTheDocument();
     });
 
@@ -141,7 +144,47 @@ describe("Mobile responsiveness and smartphone camera controls", () => {
     });
   });
 
-  it("captures an image from camera preview and sends it to backend upload + start endpoints", async () => {
+  it("analyzes uploaded images immediately via local detector without slow upload/start round-trips", async () => {
+    const uploadMedia = vi.fn().mockResolvedValue(true);
+    const analyzeFrame = vi.fn().mockResolvedValue(true);
+    const analyzeLocalImage = vi.fn().mockResolvedValue(true);
+    const startProcessing = vi.fn().mockResolvedValue({ ok: true });
+    const stopProcessing = vi.fn().mockResolvedValue(undefined);
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-image");
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      const { container } = render(
+        <CameraFeedPanel
+          data={baseData}
+          isProcessing={false}
+          startProcessing={startProcessing}
+          stopProcessing={stopProcessing}
+          uploadMedia={uploadMedia}
+          analyzeFrame={analyzeFrame}
+          analyzeLocalImage={analyzeLocalImage}
+        />,
+      );
+
+      const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+      const imageFile = new File(["img"], "crowd.jpg", { type: "image/jpeg" });
+      fireEvent.change(fileInput, { target: { files: [imageFile] } });
+
+      await waitFor(() => {
+        expect(analyzeLocalImage).toHaveBeenCalledWith(imageFile);
+      });
+      expect(uploadMedia).not.toHaveBeenCalled();
+      expect(startProcessing).not.toHaveBeenCalled();
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it("continuously analyzes live camera frames directly on the video element without capturing image files", async () => {
     const rear = createMockStream("environment");
     Object.defineProperty(navigator, "mediaDevices", {
       writable: true,
@@ -152,47 +195,35 @@ describe("Mobile responsiveness and smartphone camera controls", () => {
       },
     });
 
-    const drawImage = vi.fn();
-    const origCreateElement = document.createElement.bind(document);
-    vi.spyOn(document, "createElement").mockImplementation((tagName: string) => {
-      const el = origCreateElement(tagName);
-      if (tagName.toLowerCase() === "canvas") {
-        (el as HTMLCanvasElement).getContext = vi.fn(() => ({ drawImage })) as unknown as HTMLCanvasElement["getContext"];
-        (el as HTMLCanvasElement).toBlob = (cb: BlobCallback) => cb(new Blob(["jpeg"], { type: "image/jpeg" }));
-      }
-      return el;
-    });
-
+    const analyzeLiveVideoElement = vi.fn().mockResolvedValue(true);
+    const analyzeFrame = vi.fn().mockResolvedValue(true);
     const uploadMedia = vi.fn().mockResolvedValue(true);
     const startProcessing = vi.fn().mockResolvedValue({ ok: true });
-    const stopProcessing = vi.fn().mockResolvedValue(undefined);
-
     const { container } = render(
       <CameraFeedPanel
         data={baseData}
         isProcessing={false}
         startProcessing={startProcessing}
-        stopProcessing={stopProcessing}
+        stopProcessing={vi.fn()}
         uploadMedia={uploadMedia}
+        analyzeFrame={analyzeFrame}
+        analyzeLiveVideoElement={analyzeLiveVideoElement}
+        variant="monitoring"
       />,
     );
-
-    fireEvent.click(screen.getByRole("button", { name: /Start Camera/i }));
-    await waitFor(() => expect(screen.getByRole("button", { name: /Capture Image/i })).toBeInTheDocument());
 
     const videoEl = container.querySelector("video") as HTMLVideoElement;
     Object.defineProperty(videoEl, "readyState", { value: 4, configurable: true });
     Object.defineProperty(videoEl, "videoWidth", { value: 1280, configurable: true });
     Object.defineProperty(videoEl, "videoHeight", { value: 720, configurable: true });
 
-    fireEvent.click(screen.getByRole("button", { name: /Capture Image/i }));
-
     await waitFor(() => {
-      expect(drawImage).toHaveBeenCalledTimes(1);
-      expect(uploadMedia).toHaveBeenCalledTimes(1);
-      expect(uploadMedia.mock.calls[0][0]).toBeInstanceOf(File);
-      expect(startProcessing).toHaveBeenCalledWith("upload");
+      expect(analyzeLiveVideoElement).toHaveBeenCalledWith(videoEl, "camera");
     });
+    expect(analyzeFrame).not.toHaveBeenCalled();
+    expect(uploadMedia).not.toHaveBeenCalled();
+    expect(startProcessing).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /Capture Image/i })).not.toBeInTheDocument();
   });
 
   it("shows clear messages for permission denied and insecure HTTP contexts", async () => {
@@ -212,6 +243,7 @@ describe("Mobile responsiveness and smartphone camera controls", () => {
         startProcessing={vi.fn()}
         stopProcessing={vi.fn()}
         uploadMedia={vi.fn()}
+        analyzeFrame={vi.fn()}
       />,
     );
 

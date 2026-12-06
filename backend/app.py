@@ -61,6 +61,7 @@ current_stats = {
 
 latest_frame = None
 lock = threading.Lock()
+model_lock = threading.Lock()
 GRID_ROWS = 6
 GRID_COLS = 8
 PEOPLE_PER_CELL = 2
@@ -71,14 +72,12 @@ def resolve_model_path(candidates):
         full_path = os.path.join(BASE_DIR, name)
         if os.path.exists(full_path):
             return full_path
-    return candidates[-1]
+    return candidates[0]
 
 # Use pretrained COCO models:
 # - Prefer yolov8m for still-image captures to improve dense-crowd recall
 # - Keep yolov8s for real-time video throughput
-IMAGE_MODEL_PATH = resolve_model_path(['yolov8m.pt', 'yolov8s.pt', 'yolov8n.pt'])
-VIDEO_MODEL_PATH = resolve_model_path(['yolov8s.pt', 'yolov8n.pt'])
-
+IMAGE_MODEL_PATH = resolve_model_path(['yolov8n.pt', 'yolov8s.pt', 'yolov8m.pt'])
 image_model = YOLO(IMAGE_MODEL_PATH)
 video_model = None
 VIDEO_PERSON_CLASS_IDS = []
@@ -86,6 +85,17 @@ VIDEO_PERSON_CLASS_IDS = []
 # ✅ GPU active - ENABLED for high-sensitivity processing
 if torch.cuda.is_available():
      image_model.to("cuda")
+
+def _warmup_model():
+    """First prediction is several seconds; do it at startup so the first photo is instant."""
+    try:
+        blank = np.zeros((320, 320, 3), dtype=np.uint8)
+        with model_lock:
+            image_model.predict(blank, imgsz=320, verbose=False, conf=0.2)
+    except Exception:
+        pass
+
+threading.Thread(target=_warmup_model, daemon=True).start()
 
 def get_person_class_ids(m):
     try:
@@ -130,13 +140,22 @@ VIDEO_HARMFUL_CLASS_IDS = []
 def get_video_model():
     global video_model, VIDEO_PERSON_CLASS_IDS, VIDEO_HARMFUL_CLASS_IDS
     if video_model is None:
-        m = YOLO(VIDEO_MODEL_PATH)
-        if torch.cuda.is_available():
-            m.to("cuda")
-        video_model = m
+        video_model = image_model
         VIDEO_PERSON_CLASS_IDS = get_person_class_ids(video_model)
         VIDEO_HARMFUL_CLASS_IDS = get_harmful_class_ids(video_model)
     return video_model
+
+def resize_max_dimension(frame, max_dimension):
+    height, width = frame.shape[:2]
+    largest_dimension = max(height, width)
+    if largest_dimension <= max_dimension:
+        return frame
+    scale = max_dimension / float(largest_dimension)
+    return cv2.resize(
+        frame,
+        (max(1, int(width * scale)), max(1, int(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
 
 def get_risk_level(count, threshold):
     ratio = count / threshold
@@ -436,11 +455,23 @@ def process_video(source, session_id, source_type='video'):
         fire_alert_active = False
 
         last_log_time = time.time()
+        source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        # About two detections per second of footage, run back-to-back so a one-minute
+        # file finishes in a few seconds instead of playing out in real time.
+        sample_stride = 1 if source_type == 'camera' or source_fps < 2 else max(1, int(round(source_fps / 2.0)))
         
         while processing_active and cap.isOpened():
             with lock:
                 if session_id != processing_session_id:
                     break
+            if source_type != 'camera' and frame_idx > 0 and (frame_idx % sample_stride) != 0:
+                if not cap.grab():
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    frame_idx = 0
+                    continue
+                frame_idx += 1
+                continue
+
             ret, frame = cap.read()
             if not ret:
                 # Loop uploaded files, but keep trying for live camera.
@@ -448,19 +479,19 @@ def process_video(source, session_id, source_type='video'):
                     time.sleep(0.03)
                 else:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    frame_idx = 0
                 continue
-                
-            height, width = frame.shape[:2]
-            frame = cv2.resize(frame, (960, 540))
+
+            frame = resize_max_dimension(frame, 416)
             frame_idx += 1
             
             infer_kwargs = {
-                "conf": 0.08,
+                "conf": 0.2,
                 "iou": 0.45,
-                "imgsz": 640,
+                "imgsz": 320,
                 "augment": False,
                 "verbose": False,
-                "max_det": 500
+                "max_det": 80
             }
             vm = get_video_model()
             target_classes = []
@@ -470,9 +501,9 @@ def process_video(source, session_id, source_type='video'):
                 target_classes.extend(VIDEO_HARMFUL_CLASS_IDS)
             if len(target_classes) > 0:
                 infer_kwargs["classes"] = sorted(list(set(target_classes)))
-            results = vm(frame, **infer_kwargs)[0]
+            with model_lock:
+                results = vm(frame, **infer_kwargs)[0]
 
-            print(f"DEBUG: YOLO found {len(results.boxes)} boxes")
             instant_count = 0
             person_boxes, head_boxes = filter_and_deduplicate_person_boxes(
                 results.boxes, VIDEO_PERSON_CLASS_IDS, frame.shape[1], frame.shape[0]
@@ -622,11 +653,12 @@ def process_video(source, session_id, source_type='video'):
                 if (not fire_detected) and fire_alert_active:
                     fire_alert_active = False
 
-                _, buffer = cv2.imencode('.jpg', frame)
+                _, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
                 latest_frame = buffer.tobytes()
                 current_stats["frameVersion"] += 1
                 
-            time.sleep(0.005)
+            if source_type == 'camera':
+                time.sleep(0.01)
             
         cap.release()
     except Exception as e:
@@ -686,6 +718,8 @@ def deduplicate_harmful_hits(raw_harms):
 
 def process_image(image_path, fast=False, keep_history=False):
     global latest_frame, current_stats
+    # Always one model pass. Rotation search and tile grids were taking several seconds per photo.
+    fast = True
 
     try:
         frame = cv2.imread(image_path)
@@ -693,7 +727,7 @@ def process_image(image_path, fast=False, keep_history=False):
             raise ValueError("Unable to read uploaded image")
 
         frame_h, frame_w = frame.shape[:2]
-        max_limit = 960 if fast else 1600
+        max_limit = 640 if fast else 1280
         max_dim = max(frame_h, frame_w)
         if max_dim > max_limit:
             scale = float(max_limit) / float(max_dim)
@@ -704,7 +738,7 @@ def process_image(image_path, fast=False, keep_history=False):
         person_classes = IMAGE_PERSON_CLASS_IDS if len(IMAGE_PERSON_CLASS_IDS) > 0 else None
         class_names = image_model.names if isinstance(image_model.names, dict) else {}
 
-        def run_person_infer(img, imgsz=1280, conf=0.10):
+        def run_person_infer(img, imgsz=1280, conf=0.10, classes=None):
             kwargs = {
                 "conf": conf,
                 "iou": 0.45,
@@ -713,9 +747,11 @@ def process_image(image_path, fast=False, keep_history=False):
                 "verbose": False,
                 "max_det": 500
             }
-            if person_classes is not None:
-                kwargs["classes"] = person_classes
-            return image_model(img, **kwargs)[0]
+            active_classes = person_classes if classes is None else classes
+            if active_classes is not None:
+                kwargs["classes"] = active_classes
+            with model_lock:
+                return image_model(img, **kwargs)[0]
 
         def extract_persons(boxes, ox=0, oy=0):
             persons = []
@@ -734,16 +770,17 @@ def process_image(image_path, fast=False, keep_history=False):
             harms = []
             passes = ((640, False),) if fast else ((320, False), (640, True), (1280, False))
             for sz, aug in passes:
-                res = image_model(
-                    img,
-                    conf=0.07,
-                    iou=0.45,
-                    imgsz=sz,
-                    augment=aug,
-                    classes=IMAGE_HARMFUL_CLASS_IDS,
-                    verbose=False,
-                    max_det=100
-                )[0]
+                with model_lock:
+                    res = image_model(
+                        img,
+                        conf=0.07,
+                        iou=0.45,
+                        imgsz=sz,
+                        augment=aug,
+                        classes=IMAGE_HARMFUL_CLASS_IDS,
+                        verbose=False,
+                        max_det=100
+                    )[0]
                 for b in res.boxes:
                     cls_id = int(b.cls[0]) if b.cls is not None else -1
                     conf = float(b.conf[0])
@@ -754,8 +791,19 @@ def process_image(image_path, fast=False, keep_history=False):
             return harms
 
         base_conf = 0.07 if is_blurry else 0.10
-        primary_imgsz = 640 if fast else 1280
-        pass_results = run_person_infer(infer_frame, imgsz=primary_imgsz, conf=base_conf)
+        primary_imgsz = 416 if fast else 960
+        fast_classes = None
+        if fast:
+            fast_classes = list(IMAGE_PERSON_CLASS_IDS)
+            if HARMFUL_DETECTION_ENABLED:
+                fast_classes.extend(IMAGE_HARMFUL_CLASS_IDS)
+            fast_classes = sorted(set(fast_classes)) or None
+        pass_results = run_person_infer(
+            infer_frame,
+            imgsz=primary_imgsz,
+            conf=base_conf,
+            classes=fast_classes,
+        )
         raw_persons = extract_persons(pass_results.boxes)
 
         frame_area = max(1.0, float(frame_w * frame_h))
@@ -817,7 +865,23 @@ def process_image(image_path, fast=False, keep_history=False):
                     add_tile_grid(4, imgsz=640, conf=0.10 if not is_blurry else 0.08)
                     kept_persons, head_boxes = deduplicate_raw_person_boxes(raw_persons, frame_w, frame_h, is_blurry=is_blurry)
 
-        raw_harms = run_harmful_infer(infer_frame)
+        if fast:
+            raw_harms = []
+            if HARMFUL_DETECTION_ENABLED:
+                for b in pass_results.boxes:
+                    cls_id = int(b.cls[0]) if b.cls is not None else -1
+                    if cls_id in IMAGE_HARMFUL_CLASS_IDS:
+                        x1, y1, x2, y2 = map(int, b.xyxy[0].tolist())
+                        raw_harms.append((
+                            str(class_names.get(cls_id, "harmful")),
+                            float(b.conf[0]),
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                        ))
+        else:
+            raw_harms = run_harmful_infer(infer_frame)
         harmful_hits = deduplicate_harmful_hits(raw_harms)
 
         people_count = len(head_boxes)
@@ -857,7 +921,7 @@ def process_image(image_path, fast=False, keep_history=False):
             for (cls_name, conf, x1, y1, x2, y2) in harmful_hits
         ]
 
-        _, buffer = cv2.imencode('.jpg', frame)
+        _, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
         now = time.strftime("%H:%M:%S")
         risk = get_risk_level(people_count, current_stats["threshold"])
         harmful_labels = sorted(list(set([h[0] for h in harmful_hits])))
@@ -994,6 +1058,165 @@ def upload_video():
     with lock:
         current_stats["mediaType"] = uploaded_media_type
     return jsonify({"message": "File uploaded successfully", "mediaType": uploaded_media_type})
+
+@app.route('/frame', methods=['POST'])
+def analyze_live_frame():
+    global latest_frame
+
+    frame_file = request.files.get('frame')
+    if frame_file is None:
+        return jsonify({"error": "No camera frame provided"}), 400
+
+    encoded_frame = frame_file.read(2 * 1024 * 1024 + 1)
+    if not encoded_frame:
+        return jsonify({"error": "Camera frame is empty"}), 400
+    if len(encoded_frame) > 2 * 1024 * 1024:
+        return jsonify({"error": "Camera frame exceeds the 2 MB limit"}), 413
+
+    frame = cv2.imdecode(np.frombuffer(encoded_frame, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return jsonify({"error": "Camera frame is not a supported image"}), 400
+
+    frame = resize_max_dimension(frame, 416)
+    frame_h, frame_w = frame.shape[:2]
+    vm = get_video_model()
+    target_classes = list(VIDEO_PERSON_CLASS_IDS)
+    if HARMFUL_DETECTION_ENABLED:
+        target_classes.extend(VIDEO_HARMFUL_CLASS_IDS)
+    infer_kwargs = {
+        "conf": 0.2,
+        "iou": 0.45,
+        "imgsz": 320,
+        "augment": False,
+        "verbose": False,
+        "max_det": 100,
+    }
+    if target_classes:
+        infer_kwargs["classes"] = sorted(set(target_classes))
+
+    started_at = time.time()
+    with model_lock:
+        results = vm(frame, **infer_kwargs)[0]
+
+    person_boxes, head_boxes = filter_and_deduplicate_person_boxes(
+        results.boxes, VIDEO_PERSON_CLASS_IDS, frame_w, frame_h
+    )
+    class_names = vm.names if isinstance(vm.names, dict) else {}
+    raw_harms = []
+    if HARMFUL_DETECTION_ENABLED:
+        for box in results.boxes:
+            cls_id = int(box.cls[0]) if box.cls is not None else -1
+            if cls_id in VIDEO_HARMFUL_CLASS_IDS:
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                raw_harms.append((
+                    str(class_names.get(cls_id, "harmful")),
+                    float(box.conf[0]),
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                ))
+    harmful_hits = deduplicate_harmful_hits(raw_harms)
+
+    for hx1, hy1, hx2, hy2 in head_boxes:
+        cv2.rectangle(frame, (hx1, hy1), (hx2, hy2), (0, 255, 0), 2)
+    for cls_name, confidence, x1, y1, x2, y2 in harmful_hits:
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        cv2.putText(
+            frame,
+            f"{cls_name} {confidence:.2f}",
+            (x1, max(10, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (0, 0, 255),
+            2,
+        )
+
+    occupied, overloaded, occupied_cells, occupancy_ratio, estimated_capacity, density_count = get_grid_metrics(
+        head_boxes, frame_w, frame_h
+    )
+    draw_grid(frame, occupied, overloaded)
+    encoded_ok, output_frame = cv2.imencode(
+        '.jpg',
+        frame,
+        [int(cv2.IMWRITE_JPEG_QUALITY), 75],
+    )
+    if not encoded_ok:
+        return jsonify({"error": "Unable to encode analyzed frame"}), 500
+
+    people_count = len(head_boxes)
+    harmful_labels = sorted({item[0] for item in harmful_hits})
+    now = time.strftime("%H:%M:%S")
+    head_boxes_normalized = [
+        [
+            round(x1 / float(frame_w), 4),
+            round(y1 / float(frame_h), 4),
+            round(x2 / float(frame_w), 4),
+            round(y2 / float(frame_h), 4),
+        ]
+        for x1, y1, x2, y2 in head_boxes
+    ]
+    harmful_boxes_normalized = [
+        {
+            "label": label,
+            "conf": round(float(confidence), 2),
+            "box": [
+                round(x1 / float(frame_w), 4),
+                round(y1 / float(frame_h), 4),
+                round(x2 / float(frame_w), 4),
+                round(y2 / float(frame_h), 4),
+            ],
+        }
+        for label, confidence, x1, y1, x2, y2 in harmful_hits
+    ]
+
+    with lock:
+        previous_count = current_stats["peopleCount"]
+        threshold = current_stats["threshold"]
+        risk = get_risk_level(people_count, threshold)
+        if harmful_hits:
+            risk = "danger"
+
+        latest_frame = output_frame.tobytes()
+        current_stats.update({
+            "frameVersion": current_stats["frameVersion"] + 1,
+            "peopleCount": people_count,
+            "instantCount": people_count,
+            "uniqueCount": people_count,
+            "harmfulObjectCount": len(harmful_labels),
+            "harmfulObjectLabels": harmful_labels,
+            "occupiedCells": occupied_cells,
+            "occupancyRatio": round(occupancy_ratio, 3),
+            "estimatedCapacity": estimated_capacity,
+            "densityEstimate": density_count,
+            "riskLevel": risk,
+            "counting": False,
+            "mediaType": "camera",
+            "processingSeconds": round(time.time() - started_at, 2),
+            "timestamp": now,
+            "headBoxes": head_boxes_normalized,
+            "harmfulBoxes": harmful_boxes_normalized,
+            "fireDetected": False,
+            "fireConfidence": 0.0,
+            "blurDetected": False,
+            "blurScore": 0.0,
+            "videoOpenError": "",
+        })
+        current_stats["trendData"].append({"time": now, "count": people_count})
+        if len(current_stats["trendData"]) > 100:
+            current_stats["trendData"].pop(0)
+        if people_count != previous_count or not current_stats["logs"]:
+            current_stats["logs"].insert(0, {
+                "timestamp": now,
+                "event": "Live Camera Update",
+                "count": people_count,
+                "status": "OK" if risk == "safe" else risk.upper(),
+            })
+            if len(current_stats["logs"]) > 20:
+                current_stats["logs"].pop()
+        stats = dict(current_stats)
+
+    return jsonify(stats)
 
 @app.route('/start', methods=['POST'])
 def start_processing():
@@ -1145,16 +1368,20 @@ def update_harmful_mode():
 
 def generate_frames():
     global latest_frame
+    last_sent_version = -1
     while True:
-        if latest_frame is not None:
+        with lock:
             frame_data = latest_frame
+            version = current_stats["frameVersion"]
+        if frame_data is not None and version != last_sent_version:
+            last_sent_version = version
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n'
                    b'Content-Length: ' + str(len(frame_data)).encode() + b'\r\n\r\n' + 
                    frame_data + b'\r\n')
-            time.sleep(0.02)
+            time.sleep(0.01)
         else:
-            time.sleep(0.1)
+            time.sleep(0.03)
 
 @app.route('/')
 def index():
@@ -1167,6 +1394,7 @@ def index():
             "/start (default)": "Starts live camera unless source='upload'",
             "/stop": "POST - stop processing video",
             "/upload": "POST - upload a video file",
+            "/frame": "POST - analyze one live camera frame",
             "/capacity": "POST - update grid/capacity settings",
             "/harmful_mode": "POST - enable/disable harmful object detection",
             "/threshold": "POST - set crowd risk threshold (JSON: {threshold: int})"

@@ -12,6 +12,10 @@ const Dashboard = () => {
     startProcessing,
     stopProcessing,
     uploadMedia,
+    analyzeFrame,
+    analyzeLocalImage,
+    analyzeLiveVideoElement,
+    resetLocalSession,
     updateCapacity,
     setThreshold,
     setHarmfulMode,
@@ -34,6 +38,10 @@ const Dashboard = () => {
             startProcessing={startProcessing}
             stopProcessing={stopProcessing}
             uploadMedia={uploadMedia}
+            analyzeFrame={analyzeFrame}
+            analyzeLocalImage={analyzeLocalImage}
+            analyzeLiveVideoElement={analyzeLiveVideoElement}
+            resetLocalSession={resetLocalSession}
             variant="dashboard"
           />
         </div>

@@ -56,6 +56,40 @@ function isRearLabel(label: string): boolean {
   );
 }
 
+export async function grabFrameFromVideo(
+  video: HTMLVideoElement,
+  options?: { maxWidth?: number; quality?: number },
+): Promise<File | null> {
+  if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+    return null;
+  }
+
+  let targetW = video.videoWidth;
+  let targetH = video.videoHeight;
+  const maxWidth = options?.maxWidth;
+  if (maxWidth && targetW > maxWidth) {
+    const scale = maxWidth / targetW;
+    targetW = maxWidth;
+    targetH = Math.max(1, Math.round(targetH * scale));
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+  const quality = options?.quality ?? 0.92;
+  const blob = await new Promise<Blob | null>((resolve) => {
+    canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
+  });
+  if (!blob) return null;
+
+  return new File([blob], `live-frame-${Date.now()}.jpg`, { type: 'image/jpeg' });
+}
+
 export function useDeviceCamera() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -303,35 +337,7 @@ export function useDeviceCamera() {
     async (options?: { maxWidth?: number; quality?: number }): Promise<File | null> => {
       const video = videoRef.current;
       if (!video || !state.isActive) return null;
-
-      if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
-        return null;
-      }
-
-      let targetW = video.videoWidth;
-      let targetH = video.videoHeight;
-      const maxWidth = options?.maxWidth;
-      if (maxWidth && targetW > maxWidth) {
-        const scale = maxWidth / targetW;
-        targetW = maxWidth;
-        targetH = Math.max(1, Math.round(targetH * scale));
-      }
-
-      const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-      const quality = options?.quality ?? 0.92;
-      const blob = await new Promise<Blob | null>((resolve) => {
-        canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
-      });
-      if (!blob) return null;
-
-      return new File([blob], `camera-capture-${Date.now()}.jpg`, { type: 'image/jpeg' });
+      return grabFrameFromVideo(video, options);
     },
     [state.isActive],
   );
