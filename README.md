@@ -1,23 +1,44 @@
 # Sentinel View
 
-## Deploy to Vercel and Render
+CrowdSense is a crowd-monitoring application with a Vite/React frontend and a Flask/YOLO backend.
 
-Deploy the Flask API to Render first, then deploy the frontend to Vercel. Both platforms should use the same Git repository.
+## Live deployment
 
-### Render API
+- **Frontend:** https://sentinel-view2.vercel.app
+- **Backend health:** https://sentinel-view-current-backend.onrender.com/health
+- **GitHub repository:** https://github.com/shravani1149/sentinel-view-current
 
-The included `render.yaml` defines the Python web service. In Render, create a Blueprint from the repository and deploy `sentinel-view-api`. Its health check is `/health`; after deployment, copy the service's public URL.
+The backend health URL should return JSON with `"status": "healthy"`.
 
-The backend runs one Gunicorn worker because its processing state is held in memory. The free Render plan may sleep while idle and has limited CPU/memory, so model inference can be slow or exceed its resources.
+## Deploying updates
+
+The Vercel project and Render backend are connected to the `main` branch of this repository. To publish changes:
+
+1. Commit and push the changes to `main`.
+2. Check the latest deployment in Vercel and the latest event in Render.
+3. Wait until Vercel shows **Ready** and Render shows **Live** or **Deployed**.
 
 ### Vercel frontend
 
-Import the same repository into Vercel and set the project root to the directory containing `package.json`. Use the Vite preset, `npm install`, `npm run build`, and `dist` as the output directory. The included `vercel.json` sends app routes to `index.html` for SPA navigation.
+Vercel builds the frontend from the repository root, where `package.json` is located.
 
-In Vercel's Environment Variables, set `VITE_API_BASE` to the Render service's public URL, without a trailing slash or `/api` suffix (for example, `https://sentinel-view-api.onrender.com`). Redeploy the frontend after setting it. The backend must allow requests from the deployed frontend origin.
+- Framework: Vite
+- Build command: `npm run build`
+- Output directory: `dist`
+- Environment variable: `VITE_API_BASE=https://sentinel-view-current-backend.onrender.com`
 
-Without the Render API and `VITE_API_BASE`, the frontend can load on Vercel but its live data, uploads, and video processing will not work. The backend downloads the lightweight YOLOv8n weights when no local weights are present.
+Set `VITE_API_BASE` in the Vercel project’s Environment Variables without a trailing slash or `/api` suffix. Redeploy after changing it. The included `vercel.json` sends app routes to `index.html` for SPA navigation.
 
-## Live camera performance
+### Render backend
 
-The browser keeps the camera preview live and sends small, sequential frame samples to the backend's `/frame` endpoint for detection; these samples are not saved as uploaded media. The fast path uses the lightweight YOLOv8n model and a single inference pass. A free CPU backend still has limited processing capacity, so detection updates arrive at the backend's processing rate rather than at the camera's full frame rate. For lower latency, run the backend on a machine with a GPU or a higher-performance CPU.
+The existing Render service is `sentinel-view-current-backend`. It runs the Flask backend from the `backend` directory using its `Dockerfile`. Do not create another Render service for this deployment.
+
+The backend keeps processing state in memory, streams video, and loads YOLO models. Keep it to a single instance. Render’s free service may sleep while idle, and CPU inference may be slow or exceed its available resources.
+
+## Local development
+
+Run the frontend from the project root:
+
+```powershell
+npm.cmd install
+npm.cmd run dev
