@@ -44,5 +44,4 @@ npm.cmd install
 npm.cmd run dev
 
 ```
-#Teammate
-Sanju Khandelwal
+
